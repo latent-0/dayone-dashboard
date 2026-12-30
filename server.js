@@ -5,6 +5,7 @@ import { extname, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { getLeads } from './lib/leads.js';
+import { withStatuses, saveStatus } from './lib/lead-status.js';
 import { getAudits, auditAge } from './lib/audit.js';
 import { getGrowth, saveGrowth, HttpError } from './lib/growth.js';
 import { getCampaigns } from './lib/campaigns.js';
@@ -50,18 +51,19 @@ const server = createServer(async (req, res) => {
     }
     const url = new URL(req.url, `http://${req.headers.host}`);
 
-    if (url.pathname === '/api/leads') return json(req, res, await getLeads(url.searchParams.has('refresh')));
+    if (url.pathname === '/api/leads') return json(req, res, await withStatuses(await getLeads(url.searchParams.has('refresh'))));
     if (url.pathname === '/api/campaigns') return json(req, res, await getCampaigns(url.searchParams.has('refresh')));
     if (url.pathname === '/api/audit') return json(req, res, await getAudits(url.searchParams.has('refresh')));
-    if (url.pathname === '/api/growth') {
-      if (req.method === 'GET') return json(req, res, await getGrowth());
+    if (url.pathname === '/api/growth' || url.pathname === '/api/lead-status') {
+      const isStatus = url.pathname === '/api/lead-status';
+      if (req.method === 'GET' && !isStatus) return json(req, res, await getGrowth());
       if (req.method === 'POST') {
         if (!/application\/json/i.test(req.headers['content-type'] || '')) return json(req, res, { error: 'Send JSON' }, 415);
         let raw = '';
         for await (const chunk of req) { raw += chunk; if (raw.length > 50_000) return json(req, res, { error: 'Body too large' }, 413); }
         let body;
         try { body = JSON.parse(raw); } catch { return json(req, res, { error: 'Invalid JSON' }, 400); }
-        try { return json(req, res, await saveGrowth(body)); } catch (e) { return json(req, res, { error: e.message }, e instanceof HttpError ? e.status : 500); }
+        try { return json(req, res, await (isStatus ? saveStatus : saveGrowth)(body)); } catch (e) { return json(req, res, { error: e.message }, e instanceof HttpError ? e.status : 500); }
       }
       return json(req, res, { error: 'Method not allowed' }, 405);
     }

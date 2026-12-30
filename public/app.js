@@ -22,8 +22,8 @@ const hydrateIcons = (root = document) => root.querySelectorAll('i[data-i]').for
 const S = {
   site: 'all', view: 'overview', sub: null,
   cfg: null, leads: [], sources: [], leadsAt: null, audit: null,
-  range: 30, showFiltered: false, q: '', kind: 'all', tier: 'all', cat: 'all',
-  knownIds: null, auditBusy: false,
+  range: 30, showFiltered: false, q: '', kind: 'all', tier: 'all', status: 'all', cat: 'all',
+  knownIds: null, auditBusy: false, statusSeq: 0,
 };
 
 const CAT = { seo: 'SEO', aeo: 'AEO', geo: 'GEO', perf: 'Performance', security: 'Security' };
@@ -54,7 +54,22 @@ const siteName = (k) => S.cfg?.sites[k]?.short || k;
 const siteChip = (k) => `<span class="chip ${k}">${esc(siteName(k))}</span>`;
 const FLAG_LABEL = { test: 'Test', solicitation: 'Solicitation', geo: 'Outside ICP region' };
 const FLAG_TEXT = { test: 'a test submission', solicitation: 'a likely cold solicitation', geo: 'outside the ICP region (India / Nigeria)' };
-const tierChip = (l) => (l.tier === 'filtered' ? `<span class="chip filtered">${FLAG_LABEL[l.flags[0]] || 'Filtered'}</span>` : `<span class="chip ${l.tier}">${l.tier === 'hot' ? '🔥 Hot' : l.tier[0].toUpperCase() + l.tier.slice(1)}</span>`);
+const tierChip = (l) => (l.tier === 'filtered' ? `<span class="chip filtered">${FLAG_LABEL[l.flags[0]] || STATUS[l.status]?.label || 'Filtered'}</span>` : `<span class="chip ${l.tier}">${l.tier === 'hot' ? '🔥 Hot' : l.tier[0].toUpperCase() + l.tier.slice(1)}</span>`);
+// Lead statuses set by hand. `out` ones leave the default list and every number.
+const STATUS = {
+  pursuing: { label: 'Pursuing', cls: 'warn' }, hot: { label: 'Hot', cls: 'warn' }, warm: { label: 'Warm', cls: 'warn' },
+  qualified: { label: 'Qualified', cls: 'good' }, bant: { label: 'BANT', cls: 'good' }, appointment: { label: 'Appointment', cls: 'good' },
+  not_qualified: { label: 'Not qualified', cls: 'bad', out: true }, not_interested: { label: 'Not interested', cls: 'bad' }, junk: { label: 'Junk', cls: 'bad', out: true },
+};
+// A status set by hand beats the automatic score and junk filter.
+function applyStatus(l) {
+  l.autoTier ??= l.tier; l.autoFlags ??= l.flags;
+  const byScore = l.score >= 70 ? 'hot' : l.score >= 45 ? 'warm' : 'cold';
+  l.flags = l.status ? [] : l.autoFlags;
+  l.tier = !l.status ? l.autoTier : STATUS[l.status]?.out ? 'filtered' : l.status === 'hot' || l.status === 'warm' ? l.status : l.status === 'not_interested' ? 'cold' : byScore;
+  return l;
+}
+const statusSelect = (l) => `<select class="st-sel ${STATUS[l.status]?.cls || ''}" data-status-key="${esc(l.key)}" aria-label="Status for ${esc(l.name || l.email || 'lead')}"><option value="">Set status</option>${Object.entries(STATUS).map(([k, s]) => `<option value="${k}" ${l.status === k ? 'selected' : ''}>${s.label}</option>`).join('')}</select>`;
 const real = (l) => l.tier !== 'filtered';
 const scoped = (arr) => (S.site === 'all' ? arr : arr.filter((l) => l.site === S.site));
 const inRange = (l, days) => l.ts && Date.now() - l.ts <= days * DAY;
@@ -85,8 +100,15 @@ function setLive(state, text) {
   el.lastElementChild.textContent = text;
 }
 async function loadLeads({ force = false, quiet = false } = {}) {
+  const seq = S.statusSeq;
   try {
     const d = await api(`/api/leads${force ? '?refresh=1' : ''}`);
+    // A status was saved while this was loading, or statuses could not be read: keep the ones on screen.
+    if (seq !== S.statusSeq || d.statusError) {
+      const old = new Map(S.leads.map((l) => [l.key, l]));
+      for (const l of d.leads) { const o = old.get(l.key); if (o) { l.status = o.status; l.statusAt = o.statusAt; } }
+    }
+    d.leads.forEach(applyStatus);
     const ids = new Set(d.leads.filter(real).map((l) => l.id));
     if (S.knownIds && !quiet) {
       const fresh = d.leads.filter((l) => real(l) && !S.knownIds.has(l.id));
@@ -94,7 +116,7 @@ async function loadLeads({ force = false, quiet = false } = {}) {
     }
     S.knownIds = ids;
     S.leads = d.leads; S.sources = d.sources; S.leadsAt = Date.now();
-    setLive(d.sources.some((s) => !s.ok) ? 'err' : 'ok', d.sources.some((s) => !s.ok) ? 'Sheet error' : `Live · synced ${new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`);
+    setLive(d.statusError || d.sources.some((s) => !s.ok) ? 'err' : 'ok', d.sources.some((s) => !s.ok) ? 'Sheet error' : d.statusError ? 'Statuses unavailable' : `Live · synced ${new Date().toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`);
   } catch (e) {
     setLive('err', 'Offline');
   }
@@ -106,8 +128,40 @@ async function loadAudit(force = false) {
   try { S.audit = await api(`/api/audit${force ? '?refresh=1' : ''}`); } catch (e) { S.audit = S.audit || { error: e.message }; }
   S.auditBusy = false; render();
 }
-function toast(msg) {
+async function setStatus(key, status, { undo = true } = {}) {
+  const l = S.leads.find((x) => x.key === key); if (!l || (l.status || null) === status) return;
+  const prev = l.status || null, prevAt = l.statusAt;
+  const show = (s, at) => {
+    const cur = S.leads.find((x) => x.key === key); if (!cur) return;
+    cur.status = s; cur.statusAt = at; applyStatus(cur); S.statusSeq++;
+    renderChrome(); render();
+    if (!$('#drawer').hidden && $('#drawer').dataset.key === key) openLead(cur.id);
+  };
+  show(status, new Date().toISOString());
+  const mine = (l.saveNo = (l.saveNo || 0) + 1);
+  try {
+    // One save at a time, so quick changes to the same lead reach the server in order.
+    const save = (setStatus.queue || Promise.resolve()).then(async () => {
+      const r = await fetch('/api/lead-status', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key, status }) });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`);
+    });
+    setStatus.queue = save.catch(() => {});
+    await save;
+    S.statusSeq++;
+    const who = l.name || l.email || 'Lead';
+    toast(status ? `${who} marked ${STATUS[status].label}` : `Status cleared for ${who}`, undo ? () => setStatus(key, prev, { undo: false }) : null);
+  } catch (e) {
+    if (l.saveNo === mine) show(prev, prevAt);
+    toast(`Status not saved: ${e.message}`);
+  }
+}
+function toast(msg, onUndo) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  if (onUndo) {
+    const b = document.createElement('button'); b.textContent = 'Undo';
+    b.onclick = () => { t.hidden = true; onUndo(); };
+    t.append(b);
+  }
   clearTimeout(toast.t); toast.t = setTimeout(() => (t.hidden = true), 5000);
 }
 
@@ -136,6 +190,7 @@ function stats() {
     thisWeek, lastWeek, pipeline, last30: w(good, 0, 30).length,
     projects: good.filter((l) => l.kind === 'project').length,
     tests: all.filter((l) => l.flags[0] === 'test').length, spam: all.filter((l) => l.flags[0] === 'solicitation').length, geo: all.filter((l) => l.flags[0] === 'geo').length,
+    ruledOut: all.filter((l) => STATUS[l.status]?.out).length,
   };
 }
 
@@ -198,13 +253,13 @@ function viewOverview() {
     <div class="card kpi"><div class="label">New this week</div><div class="val">${st.thisWeek}</div><div class="note">${delta}</div></div>
     <div class="card kpi"><div class="label">Hot leads</div><div class="val">${st.hot.length}<small>+ ${st.warm.length} warm</small></div><div class="note">Score ≥ 70: budget, timing, fit</div></div>
     <div class="card kpi"><div class="label">Declared pipeline</div><div class="val">${st.pipeline ? fmtMoney(st.pipeline) : '—'}</div><div class="note">${st.projects} project enquir${st.projects === 1 ? 'y' : 'ies'} (midpoint of stated budgets)</div></div>
-    <div class="card kpi"><div class="label">Inbox noise filtered</div><div class="val">${st.total ? Math.round((st.noise / st.total) * 100) : 0}<small>%</small></div><div class="note">${st.tests} test · ${st.spam} cold solicitation</div></div>
+    <div class="card kpi"><div class="label">Inbox noise filtered</div><div class="val">${st.total ? Math.round((st.noise / st.total) * 100) : 0}<small>%</small></div><div class="note">${st.tests} test · ${st.spam} cold solicitation${st.ruledOut ? ` · ${st.ruledOut} marked by hand` : ''}</div></div>
     <div class="card kpi"><div class="label">Search + AI visibility</div><div class="val" style="color:${visAvg === null ? 'inherit' : scoreColor(visAvg)}">${visAvg ?? '…'}<small>/ 100</small></div><div class="note">${A?.sites ? 'Average across both sites' : 'Auditing sites…'}</div></div>
   </div>`;
 
-  const chart = `<div class="card"><div class="card-h"><div><h3>Submissions over time</h3><p class="sub">Live from ${S.sources.filter((s) => s.ok && s.rows).length} Google Sheet tabs${S.showFiltered ? ' · including test &amp; spam' : ''}</p></div>
+  const chart = `<div class="card"><div class="card-h"><div><h3>Submissions over time</h3><p class="sub">Live from ${S.sources.filter((s) => s.ok && s.rows).length} Google Sheet tabs${S.showFiltered ? ' · including junk &amp; filtered' : ''}</p></div>
     <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap">
-      <label class="switch"><input type="checkbox" id="chkFiltered" ${S.showFiltered ? 'checked' : ''}> Show test &amp; spam</label>
+      <label class="switch"><input type="checkbox" id="chkFiltered" ${S.showFiltered ? 'checked' : ''}> Show junk &amp; filtered</label>
       <div class="seg small" id="rangeSeg">${[[14, '14d'], [30, '30d'], [90, '90d']].map(([n, l]) => `<button data-range="${n}" class="${S.range === n ? 'on' : ''}">${l}</button>`).join('')}</div></div></div>
     ${timeline(S.range)}
     <div style="display:flex;gap:16px;font-size:12px;margin-top:6px;color:var(--muted)">${Object.values(S.cfg.sites).map((s) => `<span><i class="dot" style="background:${SITE_COLOR[s.key]}"></i> ${esc(s.short)}</span>`).join('')}</div></div>`;
@@ -260,44 +315,53 @@ function topActions(vis) {
 }
 
 // ----- Leads -----
-function filteredLeads() {
+// Everything except the status filter, so the status buttons can show their counts.
+function leadsBeforeStatus() {
   const q = S.q.toLowerCase();
   return scoped(S.leads).filter((l) =>
-    (S.showFiltered || real(l)) && (S.kind === 'all' || l.kind === S.kind) && (S.tier === 'all' || l.tier === S.tier) &&
+    (S.kind === 'all' || l.kind === S.kind) && (S.tier === 'all' || l.tier === S.tier) &&
     (!q || `${l.name} ${l.email} ${l.company} ${l.message} ${l.industry} ${l.budget}`.toLowerCase().includes(q)));
 }
+const statusMatch = (l, st) => (st === 'all' ? S.showFiltered || real(l) : st === 'none' ? !l.status && (S.showFiltered || real(l)) : l.status === st);
+const filteredLeads = () => leadsBeforeStatus().filter((l) => statusMatch(l, S.status));
 function viewLeads() {
+  const base = leadsBeforeStatus();
   const rows = filteredLeads();
+  const statusBtns = [['all', 'All'], ['none', 'No status yet'], ...Object.entries(STATUS).map(([k, s]) => [k, s.label])];
   return `<div class="card">
     <div class="filters">
       <input class="input" id="q" placeholder="Search name, email, company, message…" value="${esc(S.q)}">
       <div class="seg small" id="kindSeg">${[['all', 'All types'], ['project', 'Project enquiries'], ['contact', 'Contact'], ['application', 'Applications']].map(([k, l]) => `<button data-kind="${k}" class="${S.kind === k ? 'on' : ''}">${l}</button>`).join('')}</div>
       <div class="seg small" id="tierSeg">${[['all', 'Any score'], ['hot', 'Hot'], ['warm', 'Warm'], ['cold', 'Cold']].map(([k, l]) => `<button data-tier="${k}" class="${S.tier === k ? 'on' : ''}">${l}</button>`).join('')}</div>
-      <label class="switch"><input type="checkbox" id="chkFiltered" ${S.showFiltered ? 'checked' : ''}> Show test &amp; spam</label>
+      <label class="switch"><input type="checkbox" id="chkFiltered" ${S.showFiltered ? 'checked' : ''}> Show junk &amp; filtered</label>
       <button class="btn" id="export" style="margin-left:auto">Export CSV</button>
+      <div class="seg small" id="statusSeg" aria-label="Filter by status">${statusBtns.map(([k, l]) => `<button data-stfilter="${k}" class="${S.status === k ? 'on' : ''}">${l} <span class="n">${base.filter((x) => statusMatch(x, k)).length}</span></button>`).join('')}</div>
     </div>
-    ${rows.length ? `<div class="tbl-wrap"><table><thead><tr><th>Received</th><th>Contact</th><th>Company</th><th>Type</th><th>Brief</th><th>Fit</th></tr></thead><tbody>
+    ${rows.length ? `<div class="tbl-wrap"><table><thead><tr><th>Received</th><th>Status</th><th>Contact</th><th>Company</th><th>Type</th><th>Brief</th><th>Fit</th></tr></thead><tbody>
       ${rows.map((l) => `<tr class="click" data-lead="${esc(l.id)}">
         <td style="white-space:nowrap"><div>${ago(l.ts)}</div><div class="sm">${siteChip(l.site)}</div></td>
-        <td><div class="who">${esc(l.name || '—')}</div><div class="sm">${esc(l.email)}</div></td>
+        <td>${statusSelect(l)}</td>
+        <td><div class="who">${esc(l.name || l.tab)}</div><div class="sm">${esc(l.email)}</div></td>
         <td>${esc(l.company || '—')}<div class="sm">${esc(l.role || l.industry || '')}</div></td>
         <td>${esc(l.kindLabel)}<div class="sm">${esc(l.tab)}</div></td>
         <td><div class="clip">${esc(l.budget ? l.budget + ' · ' : '')}${esc(l.message || l.interest || '—')}</div></td>
         <td>${tierChip(l)}<div class="sm">${l.score}/100</div></td></tr>`).join('')}</tbody></table></div>`
-      : `<div class="empty"><b>No leads match</b>Try clearing filters or enabling “Show test &amp; spam”.</div>`}
+      : `<div class="empty"><b>No leads match</b>Try clearing filters or enabling “Show junk &amp; filtered”.</div>`}
     </div>`;
 }
 
 function openLead(id) {
   const l = S.leads.find((x) => x.id === id); if (!l) return;
   const row = (k, v) => (v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '');
+  $('#drawer').dataset.key = l.key;
   $('#drawer').innerHTML = `<button class="x" id="closeDrawer" aria-label="Close">×</button>
     <div style="display:flex;gap:8px;margin-bottom:12px">${siteChip(l.site)} ${tierChip(l)}</div>
     <h2>${esc(l.name || l.email)}</h2><p class="muted" style="margin:2px 0 0">${esc(l.kindLabel)} · ${fullDate(l.ts)} (${ago(l.ts)})</p>
+    <div class="st-row"><b>Status</b>${statusSelect(l)}${l.status ? `<span class="sm muted">set ${ago(Date.parse(l.statusAt))}</span>` : ''}</div>
     ${l.flags.length ? `<div class="callout info" style="margin-top:16px">Auto-flagged as <b>${FLAG_TEXT[l.flags[0]] || 'filtered'}</b>${l.geoReason && l.flags[0] === 'geo' ? ` (${esc(l.geoReason)})` : ''} and excluded from your numbers.</div>` : ''}
     <dl>${row('Email', l.email)}${row('Phone', l.phone)}${l.phoneError ? '<dt>Phone</dt><dd>Stored as #ERROR! in the sheet (see Insights → data quality)</dd>' : ''}${row('Company', l.company)}${row('Role', l.role)}${row('Industry', l.industry)}${row('Interest', l.interest)}${row('Goal', l.goal)}${row('Building', l.building)}${row('Budget', l.budget)}${row('Start', l.start)}${row('Deliver', l.deliver)}${row('Funding', l.funding)}${row('Engagement', l.engagement)}${row('Link', l.link)}${row('Source', l.source)}${row('Sheet tab', `${siteName(l.site)} › ${l.tab}`)}${row('Lead score', `${l.score}/100`)}</dl>
     ${l.fullMessage ? `<h3 style="margin:0 0 8px;font-size:13px">Message</h3><div class="msg">${esc(l.fullMessage)}</div>` : ''}
-    <div class="row">${l.email ? `<a class="btn primary" href="mailto:${esc(l.email)}?subject=${encodeURIComponent('Re: your enquiry to ' + (S.cfg.sites[l.site]?.name || 'Dayone'))}">Reply by email</a>` : ''}${l.email ? `<button class="btn" id="copyMail">Copy email</button>` : ''}<a class="btn" target="_blank" rel="noopener" href="${esc(S.cfg.sites[l.site].sheetUrl)}">Open sheet</a></div>`;
+    <div class="row">${l.email ? `<a class="btn primary" href="mailto:${esc(l.email)}?subject=${encodeURIComponent('Re: your enquiry to ' + (S.cfg.sites[l.site]?.name || 'Dayone'))}">Reply by email</a>` : ''}${l.email ? `<button class="btn" id="copyMail">Copy email</button>` : ''}<a class="btn" target="_blank" rel="noopener" href="${esc(l.sheetUrl || S.cfg.sites[l.site].sheetUrl)}">Open sheet</a></div>`;
   $('#drawer').hidden = false; $('#drawerBg').hidden = false;
   $('#closeDrawer').onclick = closeDrawer;
   const cm = $('#copyMail'); if (cm) cm.onclick = () => { navigator.clipboard?.writeText(l.email); toast('Email copied'); };
@@ -308,7 +372,7 @@ const closeDrawer = () => { $('#drawer').hidden = true; $('#drawerBg').hidden = 
 
 function exportCsv() {
   const rows = filteredLeads();
-  const cols = ['submittedAt', 'siteName', 'kindLabel', 'tab', 'name', 'email', 'phone', 'company', 'role', 'industry', 'budget', 'start', 'funding', 'engagement', 'tier', 'score', 'message', 'source'];
+  const cols = ['submittedAt', 'siteName', 'kindLabel', 'tab', 'name', 'email', 'phone', 'company', 'role', 'industry', 'budget', 'start', 'funding', 'engagement', 'tier', 'score', 'status', 'message', 'source'];
   const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
   const csv = [cols.join(','), ...rows.map((l) => cols.map((c) => q(l[c])).join(','))].join('\n');
   const a = document.createElement('a');
@@ -429,7 +493,7 @@ function viewFunnel() {
     <div class="op-geo">
       <div><span class="op-lab">Geography: anywhere except India and Nigeria</span>
         <div class="op-chips"><span class="chip good">Core · ${GEO.core.join(', ')}</span>${GEO.expand.map((g) => `<span class="chip">${esc(g)}</span>`).join('')}<span class="chip">Everywhere else</span>${GEO.excluded.map((g) => `<span class="chip bad">✕ ${esc(g)}</span>`).join('')}</div></div>
-      <p class="op-note"><b>How it is enforced.</b> Leads from India or Nigeria (detected from the phone code, email domain or stated location) are flagged “Outside ICP region” and left out of every KPI and the funnel counts. Turn on “Show test &amp; spam” on the Leads page to review them. Outbound lists exclude accounts headquartered there. <b>Right now:</b> ${geoOut} of ${mine.length} ${esc(site.short)} submissions are outside the region.</p>
+      <p class="op-note"><b>How it is enforced.</b> Leads from India or Nigeria (detected from the phone code, email domain or stated location) are flagged “Outside ICP region” and left out of every KPI and the funnel counts. Turn on “Show junk &amp; filtered” on the Leads page to review them. Outbound lists exclude accounts headquartered there. <b>Right now:</b> ${geoOut} of ${mine.length} ${esc(site.short)} submissions are outside the region.</p>
     </div></section>`;
 
   const col = (s) => `<div class="op-col"><div class="op-colh ${s.tone}"><span>${esc(s.tag)}</span><h3>${esc(s.title)}</h3><p>Goal: ${esc(s.goal)}</p></div>
@@ -468,7 +532,7 @@ function viewInsights() {
   if (dupEmails.length) dq.push(['warn', `${dupEmails.length} contact${dupEmails.length > 1 ? 's' : ''} submitted more than once`, dupEmails.map(([e]) => e).join(', ')]);
   if (!dq.length) dq.push(['good', 'Sheet data looks clean', 'No errors, duplicates or stray test rows detected.']);
 
-  const funnel = [['All submissions', st.total, '#2a2118'], ['Excluding test rows', st.total - st.tests, '#8a4a12'], ['Excluding cold solicitations', st.total - st.tests - st.spam, '#b8650d'], ['In ICP region (not India / Nigeria)', st.good.length, '#ff7a00'], ['Warm or hot', st.hot.length + st.warm.length, '#ff4a00']];
+  const funnel = [['All submissions', st.total, '#2a2118'], ['Excluding test rows', st.total - st.tests, '#8a4a12'], ['Excluding cold solicitations', st.total - st.tests - st.spam, '#b8650d'], ['In ICP region (not India / Nigeria)', st.total - st.tests - st.spam - st.geo, '#e07000'], ['Not marked junk or not qualified', st.good.length, '#ff7a00'], ['Warm or hot', st.hot.length + st.warm.length, '#ff4a00']];
   const maxF = Math.max(1, st.total);
 
   return `<div class="grid g-2">
@@ -515,6 +579,7 @@ function render() {
   if (!S.cfg) return;
   const ae = document.activeElement;
   if (S.view === 'growth' && ae && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName) && ae.closest('.growth-form') && render.fromPoll) return;
+  if (S.view === 'leads' && ae?.classList.contains('st-sel') && render.fromPoll) return;   // don't close an open status menu
   const [t, sub] = TITLES[S.view];
   $('#title').textContent = t; $('#subtitle').textContent = sub();
   document.title = `${t} · Dayone Command Centre`;
@@ -536,12 +601,14 @@ function route() {
 }
 
 document.addEventListener('click', (e) => {
-  const t = e.target.closest('[data-site],[data-range],[data-kind],[data-tier],[data-cat],[data-sitetab],[data-funneltab],[data-lead],#printFunnel,#reaudit,#export,#refresh,#drawerBg');
+  if (e.target.closest('.st-sel')) return;
+  const t = e.target.closest('[data-site],[data-range],[data-kind],[data-tier],[data-stfilter],[data-cat],[data-sitetab],[data-funneltab],[data-lead],#printFunnel,#reaudit,#export,#refresh,#drawerBg');
   if (!t) return;
   if (t.dataset.site) { S.site = t.dataset.site; if (S.view === 'sites') S.sub = null; renderChrome(); render(); }
   else if (t.dataset.range) { S.range = +t.dataset.range; render(); }
   else if (t.dataset.kind) { S.kind = t.dataset.kind; render(); }
   else if (t.dataset.tier) { S.tier = t.dataset.tier; render(); }
+  else if (t.dataset.stfilter) { S.status = t.dataset.stfilter; render(); }
   else if (t.dataset.cat) { S.cat = t.dataset.cat; render(); }
   else if (t.dataset.sitetab) { location.hash = `#/sites/${t.dataset.sitetab}`; }
   else if (t.dataset.funneltab) { location.hash = `#/funnel/${t.dataset.funneltab}`; }
@@ -556,7 +623,7 @@ document.addEventListener('click', (e) => {
   }
 });
 document.addEventListener('input', (e) => { if (e.target.id === 'q') { S.q = e.target.value; render(); } });
-document.addEventListener('change', (e) => { if (e.target.id === 'chkFiltered') { S.showFiltered = e.target.checked; render(); } });
+document.addEventListener('change', (e) => { if (e.target.dataset.statusKey) { const v = e.target.value || null; e.target.blur(); setStatus(e.target.dataset.statusKey, v); return; } if (e.target.id === 'chkFiltered') { S.showFiltered = e.target.checked; render(); } });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
 window.addEventListener('hashchange', route);
 

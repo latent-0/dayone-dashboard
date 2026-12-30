@@ -5,3 +5,5 @@ data/history.json
 
 .vercel
 .env*
+
+data/lead-status.json

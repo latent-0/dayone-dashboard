@@ -350,3 +350,15 @@ svg text { font-family: inherit; }
 .ck.done span { color: var(--muted); text-decoration: line-through; text-decoration-color: rgba(0, 0, 0, 0.2); }
 .ck small { display: block; text-decoration: none; font-size: 11px; color: var(--good); }
 @media (max-width: 900px) { .gf-grid { grid-template-columns: 1fr 1fr; } .stage-row { grid-template-columns: repeat(3, 1fr); } }
+
+/* lead status */
+.st-sel { border: 1px solid var(--line); background: var(--surface); color: var(--ink-2); border-radius: 99px; padding: 5px 10px; font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; max-width: 140px; }
+.st-sel:hover, .st-sel:focus-visible { border-color: var(--orange); outline: none; }
+.st-sel.good { background: var(--good-bg); color: #14714a; }
+.st-sel.warn { background: var(--warn-bg); color: #9a5b00; }
+.st-sel.bad { background: var(--bad-bg); color: #b42525; }
+.st-sel option { background: #fff; color: var(--ink); }
+.st-row { display: flex; align-items: center; gap: 10px; margin-top: 16px; }
+#statusSeg { flex-wrap: wrap; }
+#statusSeg .n { opacity: 0.6; margin-left: 2px; }
+.toast button { margin-left: 12px; border: 0; background: transparent; color: var(--amber); font: inherit; font-weight: 600; cursor: pointer; }
